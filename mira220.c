@@ -129,15 +129,19 @@
  */
 #define MIRA220_PIXEL_RATE		384000000
 
-/* Total line length for 2 lanes calculated for ROW_LENGTH = 304. */
-#define MIRA220_LLP_1600x1400_304	3040
+/*
+ * Length in pixels of one ROW_LENGTH clock cycle, so that libcamera's line time
+ * (width + hblank) / pixel rate equals the real row time.
+ */
+#define MIRA220_PIXELS_PER_ROW_CLK	(MIRA220_PIXEL_RATE / MIRA220_SUPPORTED_XCLK_FREQ)
 
 /*
- * ROW_LENGTH: duration of row length in clk_in cycles; set to minimum supported
- * value for higher frame rate.
+ * ROW_LENGTH: duration of a row in clk_in cycles. The minimum gives the highest
+ * frame rate, longer rows allow longer exposures.
  */
 #define MIRA220_REG_ROW_LENGTH		CCI_REG16_LE(0x102b)
 #define MIRA220_ROW_LENGTH_MIN		304
+#define MIRA220_ROW_LENGTH_MAX		0xffff
 
 /* MIPI CSI-2 link frequency for 1.5Mbps per lane */
 #define MIRA220_LINK_FREQ_750M		750000000
@@ -978,6 +982,7 @@ struct mira220 {
 	struct v4l2_ctrl *vflip;
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vblank;
+	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
 
 	struct regmap *regmap;
@@ -996,6 +1001,17 @@ static bool mira220_is_mono(struct mira220 *mira220)
 static unsigned int mira220_min_row_length(struct mira220 *mira220)
 {
 	return MIRA220_ROW_LENGTH_MIN * (2 / mira220->lanes);
+}
+
+static u32 mira220_hblank_from_row_length(unsigned int row_length)
+{
+	return row_length * MIRA220_PIXELS_PER_ROW_CLK - MIRA220_PIXEL_ARRAY_WIDTH;
+}
+
+static unsigned int mira220_row_length(struct mira220 *mira220)
+{
+	return (mira220->hblank->val + MIRA220_PIXEL_ARRAY_WIDTH) /
+	       MIRA220_PIXELS_PER_ROW_CLK;
 }
 
 /*
@@ -1125,31 +1141,45 @@ static int mira220_write_stop_streaming_regs(struct mira220 *mira220)
 static u32 mira220_calc_exposure(struct mira220 *mira220, u32 height, u32 vblank)
 {
 	u32 max_exposure = (height + vblank) -
-			   (MIRA220_GLOB_NUM_CLK_CYCLES /
-			    mira220_min_row_length(mira220));
+			   DIV_ROUND_UP(MIRA220_GLOB_NUM_CLK_CYCLES,
+					mira220_row_length(mira220));
 
 	return min(max_exposure, MIRA220_MAX_EXPOSURE);
 }
 
 static u32 mira220_calc_min_vblank(struct mira220 *mira220)
 {
-	return (MIRA220_GLOB_NUM_CLK_CYCLES / mira220_min_row_length(mira220))
-	       + MIRA220_MIN_VBLANK_MARGIN;
+	return DIV_ROUND_UP(MIRA220_GLOB_NUM_CLK_CYCLES,
+			    mira220_row_length(mira220)) +
+	       MIRA220_MIN_VBLANK_MARGIN;
 }
 
 /*
  * The exposure register is 16 bits wide, so a frame longer than the longest
  * exposure (plus the global sampling time) cannot be filled. Limit vblank so
  * that the maximum frame length matches the maximum exposure; libcamera
- * derives its exposure limit from the frame length.
+ * derives its exposure limit from the frame length. The limit is taken at the
+ * minimum row length so that it does not move when hblank changes.
  */
 static u32 mira220_calc_max_vblank(struct mira220 *mira220, u32 height)
 {
 	u32 max_vblank = MIRA220_MAX_EXPOSURE - height +
-			 (MIRA220_GLOB_NUM_CLK_CYCLES /
-			  mira220_min_row_length(mira220));
+			 DIV_ROUND_UP(MIRA220_GLOB_NUM_CLK_CYCLES,
+				      mira220_min_row_length(mira220));
 
 	return min(max_vblank, MIRA220_MAX_VBLANK);
+}
+
+static int mira220_update_exposure_range(struct mira220 *mira220, u32 height,
+					 u32 vblank)
+{
+	u32 max_exposure = mira220_calc_exposure(mira220, height, vblank);
+	u32 def_exposure = min_t(u32, max_exposure, MIRA220_DEFAULT_EXPOSURE);
+
+	return __v4l2_ctrl_modify_range(mira220->exposure,
+				       mira220->exposure->minimum,
+				       max_exposure, mira220->exposure->step,
+				       def_exposure);
 }
 
 static int mira220_write_exposure_reg(struct mira220 *mira220, u32 exposure)
@@ -1206,18 +1236,27 @@ static int mira220_set_ctrl(struct v4l2_ctrl *ctrl)
 	state = v4l2_subdev_get_locked_active_state(&mira220->sd);
 	format = v4l2_subdev_state_get_format(state, 0);
 
-	if (ctrl->id == V4L2_CID_VBLANK) {
-		int exposure_max, exposure_def;
+	if (ctrl->id == V4L2_CID_HBLANK) {
+		u32 min_vblank = mira220_calc_min_vblank(mira220);
 
-		/* Update max exposure while meeting expected vblanking */
-		exposure_max = mira220_calc_exposure(mira220, format->height,
-						     ctrl->val);
-		exposure_def = min(exposure_max, MIRA220_DEFAULT_EXPOSURE);
-		ret = __v4l2_ctrl_modify_range(mira220->exposure,
-					       mira220->exposure->minimum,
-					       exposure_max,
-					       mira220->exposure->step,
-					       exposure_def);
+		/* The row length moves the minimum vblank and the max exposure */
+		ret = __v4l2_ctrl_modify_range(mira220->vblank, min_vblank,
+					       mira220_calc_max_vblank(mira220,
+								       format->height),
+					       1, min_vblank);
+		if (ret)
+			return ret;
+
+		ret = mira220_update_exposure_range(mira220, format->height,
+						    mira220->vblank->val);
+		if (ret)
+			return ret;
+	}
+
+	/* Update max exposure while meeting expected vblanking */
+	if (ctrl->id == V4L2_CID_VBLANK) {
+		ret = mira220_update_exposure_range(mira220, format->height,
+						    ctrl->val);
 		if (ret)
 			return ret;
 	}
@@ -1248,6 +1287,10 @@ static int mira220_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_VBLANK:
 		ret = cci_write(mira220->regmap, MIRA220_VBLANK_REG, ctrl->val,
 				NULL);
+		break;
+	case V4L2_CID_HBLANK:
+		ret = cci_write(mira220->regmap, MIRA220_REG_ROW_LENGTH,
+				mira220_row_length(mira220), NULL);
 		break;
 	default:
 		dev_info(&client->dev,
@@ -1448,12 +1491,6 @@ static int mira220_set_framefmt(struct mira220 *mira220,
 		ret = -EINVAL;
 		break;
 	}
-	if (ret)
-		return ret;
-
-	/* Program the sensor's row length. */
-	ret = cci_write(mira220->regmap, MIRA220_REG_ROW_LENGTH,
-			mira220_min_row_length(mira220), NULL);
 	if (ret)
 		return ret;
 
@@ -1794,10 +1831,9 @@ static int mira220_init_controls(struct mira220 *mira220)
 	struct v4l2_ctrl_handler *ctrl_hdlr;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl *link_freq;
-	struct v4l2_ctrl *hblank;
 	u32 max_exposure = 0;
+	u32 min_hblank;
 	u32 min_vblank;
-	u32 hblank_val;
 	int ret;
 
 	ctrl_hdlr = &mira220->ctrl_handler;
@@ -1810,6 +1846,20 @@ static int mira220_init_controls(struct mira220 *mira220)
 			  MIRA220_PIXEL_RATE, MIRA220_PIXEL_RATE, 1,
 			  MIRA220_PIXEL_RATE);
 
+	/*
+	 * hblank sets the row length; the vblank and exposure limits depend on
+	 * it, so it has to exist first.
+	 */
+	min_hblank = mira220_hblank_from_row_length(mira220_min_row_length(mira220));
+	mira220->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &mira220_ctrl_ops,
+					    V4L2_CID_HBLANK, min_hblank,
+					    mira220_hblank_from_row_length(MIRA220_ROW_LENGTH_MAX),
+					    MIRA220_PIXELS_PER_ROW_CLK, min_hblank);
+	if (!mira220->hblank) {
+		ret = ctrl_hdlr->error;
+		goto error;
+	}
+
 	min_vblank = mira220_calc_min_vblank(mira220);
 	mira220->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &mira220_ctrl_ops,
 					    V4L2_CID_VBLANK,
@@ -1821,15 +1871,6 @@ static int mira220_init_controls(struct mira220 *mira220)
 
 	link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, NULL, V4L2_CID_LINK_FREQ,
 					   0, 0, &mira220_link_freqs[0]);
-
-	/*
-	 * Scale hblank according to the number of enabled data lanes to match
-	 * row_length.
-	 */
-	hblank_val = MIRA220_LLP_1600x1400_304 * (2 / mira220->lanes)
-		   - MIRA220_PIXEL_ARRAY_WIDTH;
-	hblank = v4l2_ctrl_new_std(ctrl_hdlr, NULL, V4L2_CID_HBLANK, hblank_val,
-				   hblank_val, 1, hblank_val);
 
 	/* Max exposure is determined by vblank + vsize and Tglob. */
 	max_exposure = mira220_calc_exposure(mira220,
@@ -1869,7 +1910,6 @@ static int mira220_init_controls(struct mira220 *mira220)
 	mira220->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 	mira220->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 	link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	mira220->sd.ctrl_handler = ctrl_hdlr;
 
