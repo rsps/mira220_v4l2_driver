@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * A V4L2 driver for ams MIRA220 cameras.
+ * A V4L2 driver for indie Semiconductor MIRA220 cameras.
  *
  * Mira220 comes in monochrome, RGB and IR-RGB variants. The driver supports
  * the mono and RGB variants.
  *
- * Copyright (C) 2026, ams-OSRAM
+ * Copyright (C) 2026, indie Semiconductor
  *
  * Based on Sony IMX219 camera driver
  * Copyright (C) 2019, Raspberry Pi (Trading) Ltd
@@ -2075,6 +2075,6 @@ static struct i2c_driver mira220_i2c_driver = {
 
 module_i2c_driver(mira220_i2c_driver);
 
-MODULE_AUTHOR("Philippe Baetens <philippe.baetens@ams-osram.com>");
-MODULE_DESCRIPTION("ams MIRA220 sensor driver");
+MODULE_AUTHOR("Philippe Baetens <philippe.baetens@indie.inc>");
+MODULE_DESCRIPTION("indie Semiconductor MIRA220 sensor driver");
 MODULE_LICENSE("GPL");

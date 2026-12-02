@@ -9,7 +9,7 @@ You are welcome to open an issue if you encounter any problems or have suggestio
 
 ### 2. Pull Requests
 
-ams is happy to receive contributions from the community.
+indie Semiconductor is happy to receive contributions from the community.
 
 #### How to proceed
 
