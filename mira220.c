@@ -11,6 +11,7 @@
  * Copyright (C) 2019, Raspberry Pi (Trading) Ltd
  */
 
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -150,6 +151,37 @@
 #define MIRA220_REG_TEST_PATTERN	CCI_REG8(0x2091)
 #define MIRA220_TEST_PATTERN_DISABLE	0x00
 #define MIRA220_TEST_PATTERN_VERTICAL_GRADIENT 0x01
+
+/* On-chip data processing (datasheet section 8.4) */
+#define MIRA220_BSP_REG			CCI_REG8(0x4006)
+#define MIRA220_BSP_ENABLE		0x08
+#define MIRA220_BSP_DISABLE		0x0f
+#define MIRA220_CDS_RNC_REG		CCI_REG8(0x2045)
+#define MIRA220_CDS_IMG_REG		CCI_REG8(0x2048)
+#define MIRA220_RNC_EN_REG		CCI_REG8(0x204b)
+#define MIRA220_RNC_ENABLE		0x03
+#define MIRA220_RNC_DISABLE		0x00
+#define MIRA220_DC_CFG_REG		CCI_REG8(0x24dc)
+#define MIRA220_DC_CFG_ENABLE		BIT(0)
+#define MIRA220_DC_CFG_MODE_1D		BIT(1)
+#define MIRA220_DC_CFG_REPLACE		GENMASK(5, 4)
+#define MIRA220_DC_LIMIT_LOW_REG	CCI_REG8(0x24dd)
+#define MIRA220_DC_LIMIT_HIGH_REG	CCI_REG8(0x24de)
+#define MIRA220_DC_LIMIT_HIGH_MODE_REG	CCI_REG8(0x24df)
+#define MIRA220_DC_LIMIT_MAX		0x0f
+
+/* Driver-private control IDs; this range is not reserved in upstream uapi. */
+#define V4L2_CID_MIRA220_BASE			(V4L2_CID_USER_BASE + 0x1300)
+#define V4L2_CID_MIRA220_BSP			(V4L2_CID_MIRA220_BASE + 0)
+#define V4L2_CID_MIRA220_CDS_IMG		(V4L2_CID_MIRA220_BASE + 1)
+#define V4L2_CID_MIRA220_CDS_RNC		(V4L2_CID_MIRA220_BASE + 2)
+#define V4L2_CID_MIRA220_RNC			(V4L2_CID_MIRA220_BASE + 3)
+#define V4L2_CID_MIRA220_DC_ENABLE		(V4L2_CID_MIRA220_BASE + 4)
+#define V4L2_CID_MIRA220_DC_MODE		(V4L2_CID_MIRA220_BASE + 5)
+#define V4L2_CID_MIRA220_DC_REPLACE		(V4L2_CID_MIRA220_BASE + 6)
+#define V4L2_CID_MIRA220_DC_LIMIT_LOW		(V4L2_CID_MIRA220_BASE + 7)
+#define V4L2_CID_MIRA220_DC_LIMIT_HIGH		(V4L2_CID_MIRA220_BASE + 8)
+#define V4L2_CID_MIRA220_DC_LIMIT_HIGH_MODE	(V4L2_CID_MIRA220_BASE + 9)
 
 /* Module variant identifiers */
 #define MIRA220_MONO_PLAIN_PF		0x1e62a032
@@ -984,6 +1016,9 @@ struct mira220 {
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *dc_enable;
+	struct v4l2_ctrl *dc_mode;
+	struct v4l2_ctrl *dc_replace;
 
 	struct regmap *regmap;
 };
@@ -1292,6 +1327,45 @@ static int mira220_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(mira220->regmap, MIRA220_REG_ROW_LENGTH,
 				mira220_row_length(mira220), NULL);
 		break;
+	case V4L2_CID_MIRA220_BSP:
+		ret = cci_write(mira220->regmap, MIRA220_BSP_REG,
+				ctrl->val ? MIRA220_BSP_ENABLE :
+					    MIRA220_BSP_DISABLE, NULL);
+		break;
+	case V4L2_CID_MIRA220_CDS_IMG:
+		ret = cci_write(mira220->regmap, MIRA220_CDS_IMG_REG,
+				ctrl->val, NULL);
+		break;
+	case V4L2_CID_MIRA220_CDS_RNC:
+		ret = cci_write(mira220->regmap, MIRA220_CDS_RNC_REG,
+				ctrl->val, NULL);
+		break;
+	case V4L2_CID_MIRA220_RNC:
+		ret = cci_write(mira220->regmap, MIRA220_RNC_EN_REG,
+				ctrl->val ? MIRA220_RNC_ENABLE :
+					    MIRA220_RNC_DISABLE, NULL);
+		break;
+	case V4L2_CID_MIRA220_DC_ENABLE:
+	case V4L2_CID_MIRA220_DC_MODE:
+	case V4L2_CID_MIRA220_DC_REPLACE:
+		ret = cci_write(mira220->regmap, MIRA220_DC_CFG_REG,
+				(mira220->dc_enable->val ? MIRA220_DC_CFG_ENABLE : 0) |
+				(mira220->dc_mode->val ? MIRA220_DC_CFG_MODE_1D : 0) |
+				FIELD_PREP(MIRA220_DC_CFG_REPLACE,
+					   mira220->dc_replace->val), NULL);
+		break;
+	case V4L2_CID_MIRA220_DC_LIMIT_LOW:
+		ret = cci_write(mira220->regmap, MIRA220_DC_LIMIT_LOW_REG,
+				ctrl->val, NULL);
+		break;
+	case V4L2_CID_MIRA220_DC_LIMIT_HIGH:
+		ret = cci_write(mira220->regmap, MIRA220_DC_LIMIT_HIGH_REG,
+				ctrl->val, NULL);
+		break;
+	case V4L2_CID_MIRA220_DC_LIMIT_HIGH_MODE:
+		ret = cci_write(mira220->regmap, MIRA220_DC_LIMIT_HIGH_MODE_REG,
+				ctrl->val, NULL);
+		break;
 	default:
 		dev_info(&client->dev,
 			 "ctrl(id:0x%x,val:0x%x) is not handled\n", ctrl->id,
@@ -1307,6 +1381,91 @@ static int mira220_set_ctrl(struct v4l2_ctrl *ctrl)
 
 static const struct v4l2_ctrl_ops mira220_ctrl_ops = {
 	.s_ctrl = mira220_set_ctrl,
+};
+
+static const char *const mira220_dc_mode_menu[] = {
+	"2D",
+	"1D",
+};
+
+static const char *const mira220_dc_replace_menu[] = {
+	"Median",
+	"Mean",
+	"Minimum",
+	"Maximum",
+};
+
+static const char *const mira220_dc_limit_high_mode_menu[] = {
+	"MAX * (1 + 2^-n)",
+	"MAX + (NOT MAX) * 2^-n",
+};
+
+/* Defaults match what mira220_init_reg_list leaves programmed. */
+static const struct v4l2_ctrl_config mira220_processing_ctrls[] = {
+	{
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_BSP,
+		.name = "Black Sun Protection",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1, .step = 1, .def = 1,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_CDS_IMG,
+		.name = "Digital CDS Image",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1, .step = 1, .def = 1,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_CDS_RNC,
+		.name = "Digital CDS RNC Columns",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1, .step = 1, .def = 1,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_RNC,
+		.name = "Row Noise Correction",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1, .step = 1, .def = 1,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_DC_ENABLE,
+		.name = "Defect Pixel Correction",
+		.type = V4L2_CTRL_TYPE_BOOLEAN,
+		.max = 1, .step = 1, .def = 0,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_DC_MODE,
+		.name = "Defect Pixel Mode",
+		.type = V4L2_CTRL_TYPE_MENU,
+		.max = ARRAY_SIZE(mira220_dc_mode_menu) - 1,
+		.qmenu = mira220_dc_mode_menu,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_DC_REPLACE,
+		.name = "Defect Pixel Replacement",
+		.type = V4L2_CTRL_TYPE_MENU,
+		.max = ARRAY_SIZE(mira220_dc_replace_menu) - 1,
+		.qmenu = mira220_dc_replace_menu,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_DC_LIMIT_LOW,
+		.name = "Defect Pixel Low Limit",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.max = MIRA220_DC_LIMIT_MAX, .step = 1,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_DC_LIMIT_HIGH,
+		.name = "Defect Pixel High Limit",
+		.type = V4L2_CTRL_TYPE_INTEGER,
+		.max = MIRA220_DC_LIMIT_MAX, .step = 1,
+	}, {
+		.ops = &mira220_ctrl_ops,
+		.id = V4L2_CID_MIRA220_DC_LIMIT_HIGH_MODE,
+		.name = "Defect Pixel High Limit Mode",
+		.type = V4L2_CTRL_TYPE_MENU,
+		.max = ARRAY_SIZE(mira220_dc_limit_high_mode_menu) - 1,
+		.qmenu = mira220_dc_limit_high_mode_menu,
+	},
 };
 
 static void mira220_update_pad_format(struct mira220 *mira220,
@@ -1837,7 +1996,8 @@ static int mira220_init_controls(struct mira220 *mira220)
 	int ret;
 
 	ctrl_hdlr = &mira220->ctrl_handler;
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 12);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr,
+				     12 + ARRAY_SIZE(mira220_processing_ctrls));
 	if (ret)
 		return ret;
 
@@ -1897,6 +2057,24 @@ static int mira220_init_controls(struct mira220 *mira220)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(mira220_test_pattern_menu) - 1,
 				     0, 0, mira220_test_pattern_menu);
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(mira220_processing_ctrls); i++) {
+		struct v4l2_ctrl *ctrl =
+			v4l2_ctrl_new_custom(ctrl_hdlr,
+					     &mira220_processing_ctrls[i], NULL);
+
+		switch (mira220_processing_ctrls[i].id) {
+		case V4L2_CID_MIRA220_DC_ENABLE:
+			mira220->dc_enable = ctrl;
+			break;
+		case V4L2_CID_MIRA220_DC_MODE:
+			mira220->dc_mode = ctrl;
+			break;
+		case V4L2_CID_MIRA220_DC_REPLACE:
+			mira220->dc_replace = ctrl;
+			break;
+		}
+	}
 
 	v4l2_fwnode_device_parse(&client->dev, &props);
 	v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &mira220_ctrl_ops,
