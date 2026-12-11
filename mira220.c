@@ -15,6 +15,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hwmon.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
@@ -112,6 +113,12 @@
 #define MIRA220_OTP_CMD_REG		CCI_REG8(0x0080)
 #define MIRA220_OTP_CMD_UP		0x4
 #define MIRA220_OTP_CMD_DOWN		0x8
+
+/* Temperature sensor, gray coded; only updated while reading out (section 8.5.4) */
+#define MIRA220_TSENS_SIG_REG		CCI_REG16_LE(0x3188)
+#define MIRA220_TSENS_SIG_MASK		GENMASK(11, 0)
+#define MIRA220_TSENS_RST_REG		CCI_REG16_LE(0x318e)
+#define MIRA220_TSENS_RST_MASK		GENMASK(9, 0)
 
 /* Global sampling time */
 #define MIRA220_GLOB_NUM_CLK_CYCLES	1928
@@ -2145,9 +2152,72 @@ static int mira220_parse_endpoint(struct device *dev, struct mira220 *mira220)
 	return 0;
 }
 
+static u32 mira220_gray_to_bin(u32 gray)
+{
+	u32 bin = gray;
+
+	while (gray >>= 1)
+		bin ^= gray;
+
+	return bin;
+}
+
+/* Uncalibrated, equation 3 of the datasheet, in millidegrees Celsius */
+static int mira220_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			      u32 attr, int channel, long *val)
+{
+	struct mira220 *mira220 = dev_get_drvdata(dev);
+	struct i2c_client *client = v4l2_get_subdevdata(&mira220->sd);
+	u64 sig, rst;
+	int ret = 0;
+	int diff;
+
+	if (pm_runtime_get_if_in_use(&client->dev) <= 0)
+		return -ENODATA;
+
+	cci_read(mira220->regmap, MIRA220_TSENS_SIG_REG, &sig, &ret);
+	cci_read(mira220->regmap, MIRA220_TSENS_RST_REG, &rst, &ret);
+
+	pm_runtime_put_autosuspend(&client->dev);
+
+	if (ret)
+		return ret;
+
+	diff = mira220_gray_to_bin(sig & MIRA220_TSENS_SIG_MASK) -
+	       mira220_gray_to_bin(rst & MIRA220_TSENS_RST_MASK);
+
+	/* 0.181 mV per count, 140 mV at 25 degC, 1.63 mV/degC */
+	*val = DIV_ROUND_CLOSEST((diff * 181 - 140000) * 1000, 1630) + 25000;
+
+	return 0;
+}
+
+static umode_t mira220_hwmon_is_visible(const void *data,
+					enum hwmon_sensor_types type, u32 attr,
+					int channel)
+{
+	return 0444;
+}
+
+static const struct hwmon_ops mira220_hwmon_ops = {
+	.is_visible = mira220_hwmon_is_visible,
+	.read = mira220_hwmon_read,
+};
+
+static const struct hwmon_channel_info *const mira220_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+	NULL
+};
+
+static const struct hwmon_chip_info mira220_hwmon_chip_info = {
+	.ops = &mira220_hwmon_ops,
+	.info = mira220_hwmon_info,
+};
+
 static int mira220_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
+	struct device *hwmon;
 	struct mira220 *mira220;
 	int ret;
 
@@ -2233,6 +2303,12 @@ static int mira220_probe(struct i2c_client *client)
 			      "failed to register sensor sub-device\n");
 		goto error_subdev_cleanup;
 	}
+
+	hwmon = devm_hwmon_device_register_with_info(dev, "mira220", mira220,
+						     &mira220_hwmon_chip_info,
+						     NULL);
+	if (IS_ERR(hwmon))
+		dev_warn(dev, "failed to register hwmon: %pe\n", hwmon);
 
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
