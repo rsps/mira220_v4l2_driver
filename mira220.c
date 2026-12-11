@@ -16,7 +16,6 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hwmon.h>
-#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
@@ -1028,9 +1027,9 @@ struct mira220 {
 	struct v4l2_ctrl *dc_mode;
 	struct v4l2_ctrl *dc_replace;
 
-	/* Wafer-test temperature in mdegC, expected and as measured; 0 if no OTP calibration */
-	s32 tcal_expected;
-	s32 tcal_measured;
+	/* Equation 3 error at the OTP wafer-test point, in mdegC */
+	s32 tcal_offset;
+	bool tcal_valid;
 
 	struct regmap *regmap;
 };
@@ -2191,7 +2190,7 @@ static int mira220_otp_read16(struct mira220 *mira220, u8 addr, u16 *val)
 	return 0;
 }
 
-/* Read the wafer-test point for equation 4 (OTP 0x19, 0x1b, 0x1c) */
+/* Offset form, not equation 4's ratio: equation 3 is off by a constant, not a gain */
 static void mira220_read_temp_calibration(struct mira220 *mira220)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&mira220->sd);
@@ -2223,17 +2222,17 @@ static void mira220_read_temp_calibration(struct mira220 *mira220)
 	dev_info(dev, "OTP temperature point: chuck=%u, sig=0x%03x, rst=0x%03x, measured=%d mdegC\n",
 		 chuck, sig, rst, measured);
 
-	/* The OTP encoding is not documented, so reject implausible points */
-	if (abs(measured - (int)chuck * 1000) > 15000) {
-		dev_warn(dev, "implausible OTP temperature point, calibrated temperature disabled\n");
+	/* Unprogrammed OTP would give an arbitrary chuck temperature */
+	if (!chuck || chuck > 150) {
+		dev_warn(dev, "implausible OTP chuck temperature, calibrated temperature disabled\n");
 		return;
 	}
 
-	mira220->tcal_expected = chuck * 1000;
-	mira220->tcal_measured = measured;
+	mira220->tcal_offset = measured - (int)chuck * 1000;
+	mira220->tcal_valid = true;
 }
 
-/* Channel 0 is calibrated (equation 4), channel 1 is uncalibrated; both in millidegrees Celsius */
+/* Channel 0 is calibrated, channel 1 is uncalibrated; both in millidegrees Celsius */
 static int mira220_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			      u32 attr, int channel, long *val)
 {
@@ -2258,8 +2257,7 @@ static int mira220_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 				      rst & MIRA220_TSENS_RST_MASK);
 
 	if (channel == 0)
-		temp = DIV_S64_ROUND_CLOSEST((s64)temp * mira220->tcal_expected,
-					     mira220->tcal_measured);
+		temp -= mira220->tcal_offset;
 
 	*val = temp;
 
@@ -2281,7 +2279,7 @@ static umode_t mira220_hwmon_is_visible(const void *data,
 {
 	const struct mira220 *mira220 = data;
 
-	if (channel == 0 && !mira220->tcal_measured)
+	if (channel == 0 && !mira220->tcal_valid)
 		return 0;
 
 	return 0444;
