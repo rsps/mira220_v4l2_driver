@@ -16,6 +16,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/hwmon.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
@@ -1026,6 +1027,10 @@ struct mira220 {
 	struct v4l2_ctrl *dc_enable;
 	struct v4l2_ctrl *dc_mode;
 	struct v4l2_ctrl *dc_replace;
+
+	/* Wafer-test temperature in mdegC, expected and as measured; 0 if no OTP calibration */
+	s32 tcal_expected;
+	s32 tcal_measured;
 
 	struct regmap *regmap;
 };
@@ -2163,6 +2168,72 @@ static u32 mira220_gray_to_bin(u32 gray)
 }
 
 /* Uncalibrated, equation 3 of the datasheet, in millidegrees Celsius */
+static int mira220_tsens_to_mdegc(u32 sig, u32 rst)
+{
+	int diff = mira220_gray_to_bin(sig) - mira220_gray_to_bin(rst);
+
+	/* 0.181 mV per count, 140 mV at 25 degC, 1.63 mV/degC */
+	return DIV_ROUND_CLOSEST((diff * 181 - 140000) * 1000, 1630) + 25000;
+}
+
+static int mira220_otp_read16(struct mira220 *mira220, u8 addr, u16 *val)
+{
+	u8 lo, hi;
+	int ret = 0;
+
+	mira220_otp_read(mira220, addr, 0, &lo, &ret);
+	mira220_otp_read(mira220, addr, 1, &hi, &ret);
+	if (ret)
+		return ret;
+
+	*val = lo | hi << 8;
+
+	return 0;
+}
+
+/* Read the wafer-test point for equation 4 (OTP 0x19, 0x1b, 0x1c) */
+static void mira220_read_temp_calibration(struct mira220 *mira220)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&mira220->sd);
+	struct device *dev = &client->dev;
+	u16 chuck, sig, rst;
+	int measured;
+	int ret;
+
+	if (mira220_otp_power_on(mira220))
+		return;
+
+	ret = mira220_otp_read16(mira220, 0x19, &chuck);
+	if (!ret)
+		ret = mira220_otp_read16(mira220, 0x1b, &sig);
+	if (!ret)
+		ret = mira220_otp_read16(mira220, 0x1c, &rst);
+
+	mira220_otp_power_off(mira220);
+
+	if (ret) {
+		dev_warn(dev, "failed to read temperature calibration from OTP\n");
+		return;
+	}
+
+	sig &= MIRA220_TSENS_SIG_MASK;
+	rst &= MIRA220_TSENS_RST_MASK;
+	measured = mira220_tsens_to_mdegc(sig, rst);
+
+	dev_info(dev, "OTP temperature point: chuck=%u, sig=0x%03x, rst=0x%03x, measured=%d mdegC\n",
+		 chuck, sig, rst, measured);
+
+	/* The OTP encoding is not documented, so reject implausible points */
+	if (abs(measured - (int)chuck * 1000) > 15000) {
+		dev_warn(dev, "implausible OTP temperature point, calibrated temperature disabled\n");
+		return;
+	}
+
+	mira220->tcal_expected = chuck * 1000;
+	mira220->tcal_measured = measured;
+}
+
+/* Channel 0 is calibrated (equation 4), channel 1 is uncalibrated; both in millidegrees Celsius */
 static int mira220_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			      u32 attr, int channel, long *val)
 {
@@ -2170,7 +2241,7 @@ static int mira220_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	struct i2c_client *client = v4l2_get_subdevdata(&mira220->sd);
 	u64 sig, rst;
 	int ret = 0;
-	int diff;
+	int temp;
 
 	if (pm_runtime_get_if_in_use(&client->dev) <= 0)
 		return -ENODATA;
@@ -2183,11 +2254,23 @@ static int mira220_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	if (ret)
 		return ret;
 
-	diff = mira220_gray_to_bin(sig & MIRA220_TSENS_SIG_MASK) -
-	       mira220_gray_to_bin(rst & MIRA220_TSENS_RST_MASK);
+	temp = mira220_tsens_to_mdegc(sig & MIRA220_TSENS_SIG_MASK,
+				      rst & MIRA220_TSENS_RST_MASK);
 
-	/* 0.181 mV per count, 140 mV at 25 degC, 1.63 mV/degC */
-	*val = DIV_ROUND_CLOSEST((diff * 181 - 140000) * 1000, 1630) + 25000;
+	if (channel == 0)
+		temp = DIV_S64_ROUND_CLOSEST((s64)temp * mira220->tcal_expected,
+					     mira220->tcal_measured);
+
+	*val = temp;
+
+	return 0;
+}
+
+static int mira220_hwmon_read_string(struct device *dev,
+				     enum hwmon_sensor_types type, u32 attr,
+				     int channel, const char **str)
+{
+	*str = channel ? "uncalibrated" : "calibrated";
 
 	return 0;
 }
@@ -2196,16 +2279,24 @@ static umode_t mira220_hwmon_is_visible(const void *data,
 					enum hwmon_sensor_types type, u32 attr,
 					int channel)
 {
+	const struct mira220 *mira220 = data;
+
+	if (channel == 0 && !mira220->tcal_measured)
+		return 0;
+
 	return 0444;
 }
 
 static const struct hwmon_ops mira220_hwmon_ops = {
 	.is_visible = mira220_hwmon_is_visible,
 	.read = mira220_hwmon_read,
+	.read_string = mira220_hwmon_read_string,
 };
 
 static const struct hwmon_channel_info *const mira220_hwmon_info[] = {
-	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+	HWMON_CHANNEL_INFO(temp,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL),
 	NULL
 };
 
@@ -2271,6 +2362,8 @@ static int mira220_probe(struct i2c_client *client)
 	ret = mira220_identify_module(mira220);
 	if (ret)
 		goto error_power_off;
+
+	mira220_read_temp_calibration(mira220);
 
 	ret = mira220_init_controls(mira220);
 	if (ret)
